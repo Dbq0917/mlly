@@ -64,6 +64,27 @@ console.log(await resolve("./module.mjs", { url: import.meta.url }));
 - `conditions`: Array of conditions used for resolution algorithm (default is `['node', 'import']`)
 - `extensions`: Array of additional extensions to check if import failed (default is `['.mjs', '.cjs', '.js', '.json']`)
 
+### Resolve cache
+
+Results of `resolve`, `resolveSync`, `resolvePath` and `resolvePathSync` are
+memoised in a shared cache, keyed by the id together with the `url`,
+`conditions` and `extensions` options. The same arguments are only resolved
+once, sync and async callers share the same entry, and concurrent async calls
+with identical arguments reuse a single in-flight result.
+
+Use the cache helpers when files change (for example from a watcher) so stale
+entries do not survive:
+
+```js
+import { clearResolveCache, invalidateResolveCache } from "mlly";
+
+// Drop every cached resolution
+clearResolveCache();
+
+// Drop only the entries that consulted the changed files
+invalidateResolveCache(["/path/to/changed.mjs"]);
+```
+
 ### `resolvePath` / `resolvePathSync`
 
 Similar to `resolve` but returns a path instead of URL using `fileURLToPath`.

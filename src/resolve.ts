@@ -5,6 +5,21 @@ import { moduleResolve } from "import-meta-resolve";
 import { PackageJson, readPackageJSON } from "pkg-types";
 import { fileURLToPath, pathToFileURL, normalizeid } from "./utils";
 import { BUILTIN_MODULES } from "./_utils";
+import {
+  createResolveCacheKey,
+  getResolveCacheEntry,
+  getResolveCachePromise,
+  setResolveCacheEntry,
+  setResolveCachePromise,
+  type ResolveCacheEntry,
+} from "./resolve-cache";
+export {
+  clearResolveCache,
+  createResolveCacheKey,
+  getResolveCache,
+  invalidateResolveCache,
+} from "./resolve-cache";
+export type { ResolveCache, ResolveCacheEntry } from "./resolve-cache";
 
 const DEFAULT_CONDITIONS_SET = new Set(["node", "import"]);
 const DEFAULT_EXTENSIONS = [".mjs", ".cjs", ".js", ".json"];
@@ -36,9 +51,14 @@ function _tryModuleResolve(
   id: string,
   url: URL,
   conditions: any,
+  dependencies?: Set<string>,
 ): URL | undefined {
   try {
-    return moduleResolve(id, url, conditions) as URL;
+    const resolved = moduleResolve(id, url, conditions) as URL;
+    if (resolved.protocol === "file:") {
+      dependencies?.add(fileURLToPath(resolved));
+    }
+    return resolved;
   } catch (error: any) {
     if (!NOT_FOUND_ERRORS.has(error?.code)) {
       throw error;
@@ -46,7 +66,11 @@ function _tryModuleResolve(
   }
 }
 
-function _resolve(id: string | URL, options: ResolveOptions = {}): string {
+function _resolve(
+  id: string | URL,
+  options: ResolveOptions = {},
+  dependencies?: Set<string>,
+): string {
   if (typeof id !== "string") {
     if (id instanceof URL) {
       id = fileURLToPath(id);
@@ -74,6 +98,7 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
   if (isAbsolute(id)) {
     try {
       const stat = statSync(id);
+      dependencies?.add(normalize(id));
       if (stat.isFile()) {
         return pathToFileURL(id);
       }
@@ -94,7 +119,13 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
     (Array.isArray(options.url) ? options.url : [options.url]) as URL[]
   )
     .filter(Boolean)
-    .map((url) => new URL(normalizeid(url.toString())));
+    .map((url) => {
+      const base = new URL(normalizeid(url.toString()));
+      if (base.protocol === "file:") {
+        dependencies?.add(fileURLToPath(base));
+      }
+      return base;
+    });
   if (_urls.length === 0) {
     _urls.push(new URL(pathToFileURL(process.cwd())));
   }
@@ -114,7 +145,7 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
   let resolved: URL | undefined;
   for (const url of urls) {
     // Try simple resolve
-    resolved = _tryModuleResolve(id, url, conditionsSet);
+    resolved = _tryModuleResolve(id, url, conditionsSet, dependencies);
     if (resolved) {
       break;
     }
@@ -125,6 +156,7 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
           joinURL(id, prefix) + extension,
           url,
           conditionsSet,
+          dependencies,
         );
         if (resolved) {
           break;
@@ -152,6 +184,30 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
   return pathToFileURL(resolved);
 }
 
+function _resolveCached(
+  id: string | URL,
+  options: ResolveOptions,
+): ResolveCacheEntry {
+  const key = createResolveCacheKey(_cacheId(id), options);
+  const cached = getResolveCacheEntry(key);
+  if (cached) {
+    return cached;
+  }
+
+  const dependencies = new Set<string>();
+  const value = _resolve(id, options, dependencies);
+  const entry: ResolveCacheEntry = {
+    value,
+    dependencies: [...dependencies],
+  };
+  setResolveCacheEntry(key, entry);
+  return entry;
+}
+
+function _cacheId(id: string | URL): string {
+  return typeof id === "string" ? id : fileURLToPath(id);
+}
+
 /**
  * Synchronously resolves a module path based on the options provided.
  *
@@ -160,7 +216,7 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
  * @returns {string} The resolved URL as a string.
  */
 export function resolveSync(id: string, options?: ResolveOptions): string {
-  return _resolve(id, options);
+  return _resolveCached(id, options || {}).value;
 }
 
 /**
@@ -171,8 +227,31 @@ export function resolveSync(id: string, options?: ResolveOptions): string {
  * @returns {Promise<string>} A promise to resolve the URL as a string.
  */
 export function resolve(id: string, options?: ResolveOptions): Promise<string> {
+  const key = createResolveCacheKey(_cacheId(id), options);
+  const cached = getResolveCacheEntry(key);
+  if (cached) {
+    return Promise.resolve(cached.value);
+  }
+
+  const inFlight = getResolveCachePromise(key);
+  if (inFlight) {
+    return inFlight.then((entry) => entry.value);
+  }
+
   try {
-    return Promise.resolve(resolveSync(id, options));
+    const promise = new Promise<ResolveCacheEntry>((resolvePromise, reject) => {
+      try {
+        const dependencies = new Set<string>();
+        const value = _resolve(id, options, dependencies);
+        resolvePromise({
+          value,
+          dependencies: [...dependencies],
+        });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    return setResolveCachePromise(key, promise).then((entry) => entry.value);
   } catch (error) {
     return Promise.reject(error);
   }
