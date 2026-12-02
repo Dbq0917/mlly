@@ -46,6 +46,44 @@ function _tryModuleResolve(
   }
 }
 
+/**
+ * A single resolution probe that was actually attempted.
+ */
+export interface ResolveAttempt {
+  /**
+   * The URL or path the probe was resolved against.
+   */
+  source: string;
+  /**
+   * The candidate specifier probed against `source`.
+   */
+  candidate: string;
+}
+
+/**
+ * Maximum number of resolution probes retained on a thrown error.
+ */
+const MAX_RESOLVE_ATTEMPTS = 100;
+
+/**
+ * Error thrown when a module cannot be resolved.
+ *
+ * The `message` and `code` match the historical values so existing
+ * monitoring keeps matching them, while `attempts` lists every probe
+ * that was actually tried before the resolution failed.
+ */
+export class ModuleResolveError extends Error {
+  code: string;
+  attempts: ResolveAttempt[];
+
+  constructor(id: string, sources: URL[], attempts: ResolveAttempt[]) {
+    super(`Cannot find module ${id} imported from ${sources.join(", ")}`);
+    this.name = "ModuleResolveError";
+    this.code = "ERR_MODULE_NOT_FOUND";
+    this.attempts = attempts;
+  }
+}
+
 function _resolve(id: string | URL, options: ResolveOptions = {}): string {
   if (typeof id !== "string") {
     if (id instanceof URL) {
@@ -111,21 +149,28 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
     }
   }
 
+  const attempts: ResolveAttempt[] = [];
+  const _attempt = (candidate: string, url: URL): URL | undefined => {
+    const resolved = _tryModuleResolve(candidate, url, conditionsSet);
+    // Only record probes that actually ran; a rethrown (non not-found)
+    // error aborts the resolution before reaching this point.
+    if (attempts.length < MAX_RESOLVE_ATTEMPTS) {
+      attempts.push({ source: url.toString(), candidate });
+    }
+    return resolved;
+  };
+
   let resolved: URL | undefined;
   for (const url of urls) {
     // Try simple resolve
-    resolved = _tryModuleResolve(id, url, conditionsSet);
+    resolved = _attempt(id, url);
     if (resolved) {
       break;
     }
     // Try other extensions if not found
     for (const prefix of ["", "/index"]) {
       for (const extension of options.extensions || DEFAULT_EXTENSIONS) {
-        resolved = _tryModuleResolve(
-          joinURL(id, prefix) + extension,
-          url,
-          conditionsSet,
-        );
+        resolved = _attempt(joinURL(id, prefix) + extension, url);
         if (resolved) {
           break;
         }
@@ -141,12 +186,7 @@ function _resolve(id: string | URL, options: ResolveOptions = {}): string {
 
   // Throw error if not found
   if (!resolved) {
-    const error = new Error(
-      `Cannot find module ${id} imported from ${urls.join(", ")}`,
-    );
-    // @ts-ignore
-    error.code = "ERR_MODULE_NOT_FOUND";
-    throw error;
+    throw new ModuleResolveError(id, urls, attempts);
   }
 
   return pathToFileURL(resolved);
